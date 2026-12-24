@@ -9,12 +9,13 @@ env:
   SRC_REPO: https://github.com/storytold/pdfcraft.git
   SRC_REF: 63e484838dbfcf5af5aee11b5d12344f4d859684
   FONTS_REF: b076417b5880bd4154bd22f00695b1d28c6bea83
+  CARGO_TERM_COLOR: never
 
 jobs:
   web:
     name: Engine (Rust to WASM) + iPhone UI
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 120
     steps:
       - name: Download source
         run: |
@@ -138,8 +139,33 @@ jobs:
           cache-on-failure: true
 
       - name: Build web engine
-        working-directory: src/apps/pdfcraft-web
-        run: trunk build --release
+        working-directory: src
+        shell: bash
+        run: |
+          # wasm-opt is a common CI crash point; skipping it only makes the app file bigger
+          sed -i -E 's/data-wasm-opt="[^"]*"/data-wasm-opt="0"/g' apps/pdfcraft-web/index.html
+          build() { (cd apps/pdfcraft-web && trunk build --release) 2>&1 | tee "$GITHUB_WORKSPACE/$1"; }
+          if ! build build-phone-ui.log; then
+            echo "::warning::iPhone UI build failed. Building ORIGINAL UI instead; see the job summary."
+            git checkout -- crates
+            build build-original-ui.log
+          fi
+
+      - name: Show errors
+        if: always()
+        run: |
+          for f in build-*.log; do
+            [ -f "$f" ] || continue
+            if grep -qiE '^error|ERROR' "$f"; then
+              { echo "### $f"; echo '```'; grep -iE -A12 '^error|ERROR' "$f" | head -150; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: build-*.log
+          if-no-files-found: ignore
 
       - name: OCR models
         working-directory: src
@@ -179,7 +205,7 @@ jobs:
 
       - name: Write iOS app
         run: |
-          cat > main.swift <<'SWIFT'
+          cat > App.swift <<'SWIFT'
           import UIKit
           import WebKit
 
@@ -294,10 +320,12 @@ jobs:
           SWIFT
 
       - name: Compile and package
+        shell: bash
         run: |
           APP=Payload/PdfCraft.app
           mkdir -p "$APP"
-          xcrun -sdk iphoneos swiftc -O -parse-as-library -target arm64-apple-ios16.0 main.swift -o "$APP/PdfCraft"
+          xcrun -sdk iphoneos swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-ios16.0 App.swift -o "$APP/PdfCraft" 2>&1 \
+            | tee swift.log || { { echo '```'; grep -A5 error swift.log | head -80; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; exit 1; }
           cp -R web "$APP/web"
           sips -z 180 180 icon/pdfcraft-1024.png --out "$APP/AppIcon60x60@3x.png"
           cat > "$APP/Info.plist" <<'PLIST'
