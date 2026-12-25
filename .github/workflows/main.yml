@@ -1,365 +1,239 @@
-# PdfCraft for iPhone 15 Pro Max -> unsigned IPA
-# Put this file at .github/workflows/build-ios.yml, then Actions -> Build iPhone IPA -> Run workflow
-name: Build iPhone IPA
-
+name: PdfCraft iOS IPA
 on:
   workflow_dispatch:
-
-env:
-  SRC_REPO: https://github.com/storytold/pdfcraft.git
-  SRC_REF: 63e484838dbfcf5af5aee11b5d12344f4d859684
-  FONTS_REF: b076417b5880bd4154bd22f00695b1d28c6bea83
-  CARGO_TERM_COLOR: never
+  push:
+    paths: ['pdfcraft-main.zip', '.github/workflows/build-ios.yml']
 
 jobs:
   web:
-    name: Engine (Rust to WASM) + iPhone UI
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
-      - name: Download source
-        run: |
-          git init -q src && cd src
-          git remote add origin "$SRC_REPO"
-          git fetch -q --depth 1 origin "$SRC_REF"
-          git checkout -q FETCH_HEAD
-
-      - name: Download fonts (optional)
-        run: |
-          if git init -q craft-fonts \
-             && git -C craft-fonts fetch -q --depth 1 https://github.com/storytold/craft-fonts.git "$FONTS_REF" \
-             && git -C craft-fonts checkout -q FETCH_HEAD; then
-            echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/craft-fonts" >> "$GITHUB_ENV"
-          else
-            echo "::warning::craft-fonts not downloaded, building with default fonts"
-          fi
-
-      - name: Apply iPhone UI patch
-        working-directory: src
-        run: |
-          cat > /tmp/iphone.py <<'PY'
-          import pathlib, sys
-
-          def patch(path, old, new):
-              p = pathlib.Path(path)
-              s = p.read_text(encoding="utf-8")
-              if s.count(old) != 1:
-                  sys.exit(f"PATCH FAILED: {path}: {old!r} found {s.count(old)} times")
-              p.write_text(s.replace(old, new), encoding="utf-8")
-
-          U = "crates/ui-egui/src/"
-          T = U + "theme.rs"
-          C = U + "chrome.rs"
-
-          # Bigger text and touch targets
-          patch(T, "s.spacing.item_spacing = egui::vec2(8.0, 6.0);",
-                   "s.spacing.item_spacing = egui::vec2(8.0, 8.0);\n        s.spacing.interact_size = egui::vec2(44.0, 34.0);\n        s.spacing.icon_width = 22.0;")
-          patch(T, "s.spacing.button_padding = egui::vec2(10.0, 5.0);",
-                   "s.spacing.button_padding = egui::vec2(12.0, 8.0);")
-          patch(T, "s.spacing.scroll.bar_width = 8.0;", "s.spacing.scroll.bar_width = 12.0;")
-          patch(T, "egui::TextStyle::Body, regular(13.0)", "egui::TextStyle::Body, regular(16.0)")
-          patch(T, "egui::TextStyle::Button, regular(13.0)", "egui::TextStyle::Button, regular(16.0)")
-          patch(T, "egui::TextStyle::Small, regular(11.0)", "egui::TextStyle::Small, regular(13.0)")
-
-          patch(U + "panels/side_panels.rs", "fn document_view(app: &mut PdfCraftApp",
-                "pub(crate) fn document_view(app: &mut PdfCraftApp")
-
-          # Phone layout: large bottom bar, desktop panels hidden until "Full UI"
-          patch(C, "let hidden = app.hidden_interface();",
-                "let phone = ui.ctx().content_rect().width() < 600.0 && !full_ui(ui.ctx());\n    let hidden = app.hidden_interface();")
-          patch(C, "let modes_visible = !hidden.mode_bar(app.native_menu.is_some());",
-                   "let modes_visible = !phone && !hidden.mode_bar(app.native_menu.is_some());")
-          patch(C, "let window_ui = !hidden.window_ui;", "let window_ui = !phone && !hidden.window_ui;")
-          patch(C, ".body(|ui, _, app: &mut PdfCraftApp| window_body(app, ui))",
-                   ".body(|ui, _, app: &mut PdfCraftApp| phone_body(app, ui))")
-          patch(C, "let embedded = app.embedded;",
-                   "let embedded = app.embedded || ctx.content_rect().width() < 600.0;")
-
-          p = pathlib.Path(C)
-          p.write_text(p.read_text(encoding="utf-8") + '''
-          fn full_ui_id() -> egui::Id {
-              egui::Id::unique("pdfcraft-phone-full-ui")
-          }
-
-          fn full_ui(ctx: &egui::Context) -> bool {
-              ctx.data(|d| d.get_temp::<bool>(full_ui_id())).unwrap_or(false)
-          }
-
-          /// iPhone body: the document above a thumb-reach bar. Narrow screens only.
-          fn phone_body(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
-              let ctx = ui.ctx().clone();
-              if ctx.content_rect().width() >= 600.0 {
-                  window_body(app, ui);
-                  return;
-              }
-              let full = full_ui(&ctx);
-              let area = ui.max_rect();
-              let split = area.max.y - 60.0;
-              let top = egui::Rect::from_min_max(area.min, egui::pos2(area.max.x, split));
-              let bar = egui::Rect::from_min_max(egui::pos2(area.min.x, split), area.max);
-              ui.scope_builder(egui::UiBuilder::new().max_rect(top), |ui| {
-                  ui.set_clip_rect(top);
-                  if full {
-                      window_body(app, ui);
-                  } else {
-                      side_panels::document_view(app, ui, top);
-                  }
-              });
-              ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
-                  egui::ScrollArea::horizontal().id_salt("phone-bar").show(ui, |ui| {
-                      ui.horizontal_centered(|ui| {
-                          Button::command("file.open").label("Open").show(ui);
-                          Button::command("file.save_as").label("Save").show(ui);
-                          Button::command("view.palette").label("Tools").show(ui);
-                          Button::command("edit.find").label("Find").show(ui);
-                          Button::command("edit.undo").label("Undo").show(ui);
-                          let label = if full { "Simple" } else { "Full UI" };
-                          if ui.add(egui::Button::new(label).min_size(egui::vec2(72.0, 44.0))).clicked() {
-                              ctx.data_mut(|d| d.insert_temp(full_ui_id(), !full));
-                              ctx.request_repaint();
-                          }
-                      });
-                  });
-              });
-          }
-          ''', encoding="utf-8")
-          print("iPhone patch applied")
-          PY
-          python3 /tmp/iphone.py
-
+      - uses: actions/checkout@v4
+      - name: Unpack source
+        run: unzip -q pdfcraft-main.zip && mv pdfcraft-main src
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
+        with: { targets: wasm32-unknown-unknown }
       - uses: taiki-e/install-action@v2
-        with:
-          tool: trunk
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src
-          cache-on-failure: true
-
-      - name: Build web engine
-        working-directory: src
-        shell: bash
+        with: { tool: trunk@0.21.14 }
+      - name: Build engine (WASM) + OCR + translations
         run: |
-          # wasm-opt is a common CI crash point; skipping it only makes the app file bigger
-          sed -i -E 's/data-wasm-opt="[^"]*"/data-wasm-opt="0"/g' apps/pdfcraft-web/index.html
-          build() { (cd apps/pdfcraft-web && trunk build --release) 2>&1 | tee "$GITHUB_WORKSPACE/$1"; }
-          if ! build build-phone-ui.log; then
-            echo "::warning::iPhone UI build failed. Building ORIGINAL UI instead; see the job summary."
-            git checkout -- crates
-            build build-original-ui.log
-          fi
-
-      - name: Show errors
-        if: always()
-        run: |
-          for f in build-*.log; do
-            [ -f "$f" ] || continue
-            if grep -qiE '^error|ERROR' "$f"; then
-              { echo "### $f"; echo '```'; grep -iE -A12 '^error|ERROR' "$f" | head -150; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
+          git clone -q https://github.com/storytold/craft-fonts
+          git -C craft-fonts checkout -q b076417b5880bd4154bd22f00695b1d28c6bea83
+          git clone -q https://github.com/storytold/craft-i18n
+          git -C craft-i18n checkout -q "$(cat src/craft-i18n.rev)"
+          export CRAFT_FONTS_DIR="$PWD/craft-fonts" CRAFT_I18N_DIR="$PWD/craft-i18n"
+          cd src/apps/pdfcraft-web
+          trunk build --release
+          cd ../..
+          cargo xtask models dist/web/models
+          cp assets/app-icon/pdfcraft-1024.png dist/icon.png
       - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: build-logs
-          path: build-*.log
-          if-no-files-found: ignore
-
-      - name: OCR models
-        working-directory: src
-        run: cargo xtask models "$PWD/dist/web/models" || echo "::warning::OCR models missing, OCR will not work"
-
-      - name: Make files safe for app loading
-        working-directory: src/dist/web
-        run: |
-          sed -i -E 's/ integrity="[^"]*"//g; s/ crossorigin="[^"]*"//g; s/ crossorigin//g' index.html
-          sed -i 's/initial-scale=1"/initial-scale=1, maximum-scale=1, user-scalable=no"/' index.html
-          sed -i 's|</style>|canvas { touch-action: none; -webkit-user-select: none; -webkit-touch-callout: none; }</style>|' index.html
-          ls -la
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: web
-          path: src/dist/web
-      - uses: actions/upload-artifact@v4
-        with:
-          name: icon
-          path: src/assets/app-icon/pdfcraft-1024.png
+        with: { name: web, path: src/dist }
 
   ipa:
-    name: iPhone app + IPA
     needs: web
     runs-on: macos-15
-    timeout-minutes: 30
     steps:
       - uses: actions/download-artifact@v4
-        with:
-          name: web
-          path: web
-      - uses: actions/download-artifact@v4
-        with:
-          name: icon
-          path: icon
-
-      - name: Write iOS app
+        with: { name: web, path: dist }
+      - name: Write SwiftUI app
         run: |
-          cat > App.swift <<'SWIFT'
-          import UIKit
+          mkdir -p App/Assets.xcassets/AppIcon.appiconset
+          cp -R dist/web web
+          cp dist/icon.png App/Assets.xcassets/AppIcon.appiconset/icon.png
+          cat > App/Assets.xcassets/AppIcon.appiconset/Contents.json <<'EOF'
+          {"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}
+          EOF
+          cat > project.yml <<'EOF'
+          name: PdfCraft
+          options: { deploymentTarget: { iOS: "17.0" } }
+          targets:
+            PdfCraft:
+              type: application
+              platform: iOS
+              sources:
+                - App
+                - { path: web, type: folder }
+              settings:
+                PRODUCT_BUNDLE_IDENTIFIER: com.personal.pdfcraft
+                TARGETED_DEVICE_FAMILY: "1"
+                ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+              info:
+                path: Info.plist
+                properties:
+                  UILaunchScreen: {}
+                  UIFileSharingEnabled: true
+                  LSSupportsOpeningDocumentsInPlace: true
+                  UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+          EOF
+          cat > App/App.swift <<'EOF'
+          import SwiftUI
           import WebKit
 
-          @main
-          final class AppDelegate: UIResponder, UIApplicationDelegate {
-              var window: UIWindow?
-              func application(_ app: UIApplication, didFinishLaunchingWithOptions o: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-                  window = UIWindow(frame: UIScreen.main.bounds)
-                  window?.rootViewController = WebController()
-                  window?.makeKeyAndVisible()
-                  return true
+          @main struct PdfCraftApp: App {
+              var body: some Scene { WindowGroup { RootView() } }
+          }
+
+          struct Command: Identifiable {
+              let id, label, menu: String
+              let enabled: Bool
+          }
+
+          struct RootView: View {
+              @StateObject private var engine = Engine()
+              @State private var showAll = false
+              @State private var search = ""
+
+              var body: some View {
+                  VStack(spacing: 0) {
+                      WebView(web: engine.web)
+                      HStack {
+                          button("Open", "folder", "file.open")
+                          button("Undo", "arrow.uturn.backward", "edit.undo")
+                          button("Redo", "arrow.uturn.forward", "edit.redo")
+                          button("Find", "magnifyingglass", "edit.find")
+                          button("Save", "square.and.arrow.down", "file.save")
+                          Button { Task { await engine.load(); showAll = true } } label: { item("More", "ellipsis.circle") }
+                      }
+                      .padding(.top, 8)
+                      .background(.bar)
+                  }
+                  .sheet(isPresented: $showAll) { allCommands }
+              }
+
+              func item(_ title: String, _ icon: String) -> some View {
+                  VStack(spacing: 3) {
+                      Image(systemName: icon).font(.system(size: 21))
+                      Text(title).font(.caption2)
+                  }
+                  .frame(maxWidth: .infinity, minHeight: 46)
+              }
+
+              func button(_ title: String, _ icon: String, _ id: String) -> some View {
+                  Button { engine.run(id) } label: { item(title, icon) }
+              }
+
+              var allCommands: some View {
+                  let list = engine.commands.filter { search.isEmpty || $0.label.localizedCaseInsensitiveContains(search) }
+                  let groups = Dictionary(grouping: list, by: \.menu)
+                  return NavigationStack {
+                      List {
+                          Section { Button { pick("app.preferences") } label: { Label("Settings", systemImage: "gearshape") } }
+                          ForEach(groups.keys.sorted(), id: \.self) { key in
+                              Section(key) {
+                                  ForEach(groups[key]!) { c in
+                                      Button(c.label) { pick(c.id) }.disabled(!c.enabled)
+                                  }
+                              }
+                          }
+                      }
+                      .searchable(text: $search, prompt: "Search all tools")
+                      .navigationTitle("All Tools")
+                      .toolbar { Button("Done") { showAll = false } }
+                  }
+                  .presentationDetents([.medium, .large])
+              }
+
+              func pick(_ id: String) {
+                  showAll = false
+                  engine.run(id)
               }
           }
 
-          // Serves the bundled engine as app://local/...
-          final class Files: NSObject, WKURLSchemeHandler {
-              let root = Bundle.main.bundleURL.appendingPathComponent("web")
-              let types = ["html": "text/html", "js": "text/javascript", "wasm": "application/wasm",
-                           "json": "application/json", "css": "text/css", "svg": "image/svg+xml", "png": "image/png"]
+          struct WebView: UIViewRepresentable {
+              let web: WKWebView
+              func makeUIView(context: Context) -> WKWebView { web }
+              func updateUIView(_ view: WKWebView, context: Context) {}
+          }
+          EOF
+          cat > App/Engine.swift <<'EOF'
+          import SwiftUI
+          import WebKit
+          import UniformTypeIdentifiers
 
+          final class Files: NSObject, WKURLSchemeHandler {
               func webView(_ w: WKWebView, start task: WKURLSchemeTask) {
-                  guard let url = task.request.url else { return }
-                  let path = url.path == "/" || url.path.isEmpty ? "index.html" : String(url.path.dropFirst())
-                  let file = root.appendingPathComponent(path).standardizedFileURL
-                  guard file.path.hasPrefix(root.standardizedFileURL.path),
-                        let data = try? Data(contentsOf: file, options: .mappedIfSafe) else {
-                      task.didFailWithError(URLError(.fileDoesNotExist))
-                      return
+                  let url = task.request.url!
+                  let path = url.path.count > 1 ? String(url.path.dropFirst()) : "index.html"
+                  let file = Bundle.main.bundleURL.appendingPathComponent("web/" + path)
+                  guard let data = try? Data(contentsOf: file) else {
+                      task.didFailWithError(URLError(.fileDoesNotExist)); return
                   }
-                  let headers = ["Content-Type": types[file.pathExtension] ?? "application/octet-stream",
-                                 "Content-Length": String(data.count),
-                                 "Access-Control-Allow-Origin": "*"]
-                  task.didReceive(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!)
+                  let types = ["js": "text/javascript", "wasm": "application/wasm", "html": "text/html"]
+                  let type = types[file.pathExtension] ?? "application/octet-stream"
+                  task.didReceive(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                      headerFields: ["Content-Type": type, "Content-Length": "\(data.count)"])!)
                   task.didReceive(data)
                   task.didFinish()
               }
               func webView(_ w: WKWebView, stop task: WKURLSchemeTask) {}
           }
 
-          final class WebController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
-              var web: WKWebView!
-              var saved: URL?
+          @MainActor final class Engine: NSObject, ObservableObject, WKNavigationDelegate, WKDownloadDelegate {
+              @Published var commands: [Command] = []
+              let web: WKWebView
+              private var saved: URL?
 
-              override func viewDidLoad() {
-                  super.viewDidLoad()
-                  view.backgroundColor = .systemBackground
+              override init() {
                   let config = WKWebViewConfiguration()
-                  config.setURLSchemeHandler(Files(), forURLScheme: "app")
-                  let errors = """
-                  window.addEventListener('error', e => show(e.message));
-                  window.addEventListener('unhandledrejection', e => show(String(e.reason)));
-                  function show(t) {
-                    const d = document.createElement('div');
-                    d.textContent = t;
-                    d.style.cssText = 'position:fixed;left:8px;right:8px;top:8px;background:#b00;color:#fff;padding:8px;font:13px sans-serif;z-index:9';
-                    d.onclick = () => d.remove();
-                    document.body && document.body.appendChild(d);
-                  }
-                  """
-                  config.userContentController.addUserScript(WKUserScript(source: errors, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+                  config.setURLSchemeHandler(Files(), forURLScheme: "pdfcraft")
                   web = WKWebView(frame: .zero, configuration: config)
+                  super.init()
                   web.navigationDelegate = self
-                  web.uiDelegate = self
                   web.scrollView.isScrollEnabled = false
-                  web.scrollView.bounces = false
-                  web.scrollView.contentInsetAdjustmentBehavior = .never
-                  web.translatesAutoresizingMaskIntoConstraints = false
-                  view.addSubview(web)
-                  // Safe area + side margin: the canvas itself is moved, so touches stay aligned.
-                  let g = view.safeAreaLayoutGuide
-                  NSLayoutConstraint.activate([
-                      web.topAnchor.constraint(equalTo: g.topAnchor),
-                      web.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
-                      web.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 4),
-                      web.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -4)
-                  ])
-                  web.load(URLRequest(url: URL(string: "app://local/index.html")!))
+                  web.load(URLRequest(url: URL(string: "pdfcraft://app/index.html?control&embedded")!))
               }
 
-              func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-                  if a.shouldPerformDownload { decisionHandler(.download); return }
-                  if let u = a.request.url, ["http", "https", "mailto"].contains(u.scheme ?? "") {
-                      UIApplication.shared.open(u)
-                      decisionHandler(.cancel)
-                      return
-                  }
-                  decisionHandler(.allow)
+              func run(_ id: String) {
+                  UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                  web.evaluateJavaScript("window.pdfcraft && window.pdfcraft.execute('\(id)'); void 0")
               }
-              func webView(_ w: WKWebView, createWebViewWith c: WKWebViewConfiguration, for a: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-                  if let u = a.request.url, ["http", "https", "mailto"].contains(u.scheme ?? "") { UIApplication.shared.open(u) }
-                  return nil
+
+              func load() async {
+                  let js = "const r = await window.pdfcraft.commands(); return JSON.stringify((r.result || r).commands)"
+                  guard let text = try? await web.callAsyncJavaScript(js, contentWorld: .page) as? String,
+                        let list = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: Any]]
+                  else { return }
+                  commands = list.compactMap { d in
+                      guard let id = d["id"] as? String, let label = d["label"] as? String, id != "ui.panel" else { return nil }
+                      return Command(id: id, label: label, menu: d["menu"] as? String ?? "Other", enabled: d["enabled"] as? Bool ?? true)
+                  }
+              }
+
+              func webView(_ w: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+                  if action.shouldPerformDownload { return .download }
+                  if let url = action.request.url, ["http", "https", "mailto"].contains(url.scheme ?? "") {
+                      await UIApplication.shared.open(url)
+                      return .cancel
+                  }
+                  return .allow
               }
               func webView(_ w: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
                   download.delegate = self
               }
-              func download(_ d: WKDownload, decideDestinationUsing r: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-                  let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-                  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                  saved = dir.appendingPathComponent(suggestedFilename)
-                  completionHandler(saved)
+              func download(_ d: WKDownload, decideDestinationUsing r: URLResponse, suggestedFilename name: String) async -> URL? {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+                  try? FileManager.default.removeItem(at: url)
+                  saved = url
+                  return url
               }
-              func downloadDidFinish(_ d: WKDownload) {
-                  guard let url = saved else { return }
-                  present(UIDocumentPickerViewController(forExporting: [url], asCopy: true), animated: true)
-              }
-              func webViewWebContentProcessDidTerminate(_ w: WKWebView) {
-                  let alert = UIAlertController(title: "PdfCraft restarted", message: "iOS closed the engine, usually because a file was too large.", preferredStyle: .alert)
-                  alert.addAction(UIAlertAction(title: "Reload", style: .default) { _ in w.reload() })
-                  present(alert, animated: true)
+              func downloadDidFinish(_ download: WKDownload) {
+                  guard let saved, let root = web.window?.rootViewController else { return }
+                  var top = root
+                  while let next = top.presentedViewController { top = next }
+                  top.present(UIDocumentPickerViewController(forExporting: [saved], asCopy: true), animated: true)
               }
           }
-          SWIFT
-
-      - name: Compile and package
-        shell: bash
+          EOF
+      - name: Build unsigned IPA
         run: |
-          APP=Payload/PdfCraft.app
-          mkdir -p "$APP"
-          xcrun -sdk iphoneos swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-ios16.0 App.swift -o "$APP/PdfCraft" 2>&1 \
-            | tee swift.log || { { echo '```'; grep -A5 error swift.log | head -80; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; exit 1; }
-          cp -R web "$APP/web"
-          sips -z 180 180 icon/pdfcraft-1024.png --out "$APP/AppIcon60x60@3x.png"
-          cat > "$APP/Info.plist" <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>CFBundleIdentifier</key><string>com.sifat.pdfcraft</string>
-            <key>CFBundleName</key><string>PdfCraft</string>
-            <key>CFBundleDisplayName</key><string>PdfCraft</string>
-            <key>CFBundleExecutable</key><string>PdfCraft</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.23.1</string>
-            <key>CFBundleVersion</key><string>1</string>
-            <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
-            <key>DTPlatformName</key><string>iphoneos</string>
-            <key>MinimumOSVersion</key><string>16.0</string>
-            <key>LSRequiresIPhoneOS</key><true/>
-            <key>UIDeviceFamily</key><array><integer>1</integer></array>
-            <key>UILaunchScreen</key><dict/>
-            <key>UISupportedInterfaceOrientations</key><array>
-              <string>UIInterfaceOrientationPortrait</string>
-              <string>UIInterfaceOrientationLandscapeLeft</string>
-              <string>UIInterfaceOrientationLandscapeRight</string>
-            </array>
-            <key>CFBundleIcons</key><dict><key>CFBundlePrimaryIcon</key><dict>
-              <key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array>
-            </dict></dict>
-          </dict></plist>
-          PLIST
-          plutil -lint "$APP/Info.plist"
-          zip -qr9 PdfCraft-unsigned.ipa Payload
-          ls -lh PdfCraft-unsigned.ipa
-
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project PdfCraft.xcodeproj -scheme PdfCraft -configuration Release \
+            -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/PdfCraft.app Payload/
+          zip -qr PdfCraft-unsigned.ipa Payload
       - uses: actions/upload-artifact@v4
-        with:
-          name: PdfCraft-iPhone-IPA
-          path: PdfCraft-unsigned.ipa
+        with: { name: PdfCraft-ipa, path: PdfCraft-unsigned.ipa }
