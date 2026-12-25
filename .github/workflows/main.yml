@@ -2,16 +2,15 @@ name: PdfCraft iOS IPA
 on:
   workflow_dispatch:
   push:
-    paths: ['pdfcraft-main.zip', '.github/workflows/build-ios.yml']
+    paths: ['.github/workflows/build-ios.yml']
 
 jobs:
   web:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - name: Unpack source
-        run: unzip -q pdfcraft-main.zip && mv pdfcraft-main src
+      - name: Get PdfCraft source
+        run: git clone -q --depth 1 https://github.com/storytold/pdfcraft src
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: wasm32-unknown-unknown }
       - uses: taiki-e/install-action@v2
@@ -19,7 +18,8 @@ jobs:
       - name: Build engine (WASM) + OCR + translations
         run: |
           git clone -q https://github.com/storytold/craft-fonts
-          git -C craft-fonts checkout -q b076417b5880bd4154bd22f00695b1d28c6bea83
+          REF=$(grep -m1 'craft-fonts-ref:' src/.github/workflows/release.yml | awk '{print $2}')
+          git -C craft-fonts checkout -q "${REF:-main}"
           git clone -q https://github.com/storytold/craft-i18n
           git -C craft-i18n checkout -q "$(cat src/craft-i18n.rev)"
           export CRAFT_FONTS_DIR="$PWD/craft-fonts" CRAFT_I18N_DIR="$PWD/craft-i18n"
