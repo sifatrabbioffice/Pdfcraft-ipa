@@ -1,239 +1,336 @@
-name: PdfCraft iOS IPA
-on:
-  workflow_dispatch:
-  push:
-    paths: ['.github/workflows/build-ios.yml']
-
+name: PdfCraft Raw iOS
+on: workflow_dispatch
 jobs:
-  web:
-    runs-on: ubuntu-latest
+  ipa:
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
-      - name: Get PdfCraft source
-        run: git clone -q --depth 1 https://github.com/storytold/pdfcraft src
-      - uses: dtolnay/rust-toolchain@stable
-        with: { targets: wasm32-unknown-unknown }
-      - uses: taiki-e/install-action@v2
-        with: { tool: trunk@0.21.14 }
-      - name: Build engine (WASM) + OCR + translations
+      - uses: actions/checkout@v4
+      - name: Unpack and add iOS files
         run: |
-          git clone -q https://github.com/storytold/craft-fonts
-          REF=$(grep -m1 'craft-fonts-ref:' src/.github/workflows/release.yml | awk '{print $2}')
-          git -C craft-fonts checkout -q "${REF:-main}"
-          git clone -q https://github.com/storytold/craft-i18n
-          git -C craft-i18n checkout -q "$(cat src/craft-i18n.rev)"
-          export CRAFT_FONTS_DIR="$PWD/craft-fonts" CRAFT_I18N_DIR="$PWD/craft-i18n"
-          cd src/apps/pdfcraft-web
-          trunk build --release
-          cd ../..
-          cargo xtask models dist/web/models
-          cp assets/app-icon/pdfcraft-1024.png dist/icon.png
-      - uses: actions/upload-artifact@v4
-        with: { name: web, path: src/dist }
-
-  ipa:
-    needs: web
-    runs-on: macos-15
-    steps:
-      - uses: actions/download-artifact@v4
-        with: { name: web, path: dist }
-      - name: Write SwiftUI app
-        run: |
-          mkdir -p App/Assets.xcassets/AppIcon.appiconset
-          cp -R dist/web web
-          cp dist/icon.png App/Assets.xcassets/AppIcon.appiconset/icon.png
-          cat > App/Assets.xcassets/AppIcon.appiconset/Contents.json <<'EOF'
-          {"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}
+          unzip -q pdfcraft-main.zip
+          cd pdfcraft-main
+          mkdir -p apps/ios-bridge/src ios
+          cat > apps/ios-bridge/Cargo.toml <<'EOF'
+          [package]
+          name = "pdfcraft-ios-bridge"
+          version = "0.1.0"
+          edition = "2024"
+          [lib]
+          crate-type = ["staticlib"]
+          [dependencies]
+          pdfcraft-create = { workspace = true }
+          pdfcraft-render = { workspace = true }
+          pdfcraft-cos = { workspace = true }
           EOF
-          cat > project.yml <<'EOF'
-          name: PdfCraft
-          options: { deploymentTarget: { iOS: "17.0" } }
+          cat > apps/ios-bridge/src/lib.rs <<'EOF'
+          use pdfcraft_create::{ImagePage, ImageResolution, from_images_with};
+          use pdfcraft_render::{PageRenderer, RenderConfig, RenderRequest};
+          use std::ffi::{CStr, c_char};
+          use std::sync::Arc;
+
+          unsafe fn text<'a>(p: *const c_char) -> &'a str {
+              unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
+          }
+
+          fn make(list: &str, out: &str, a4: bool) -> Option<()> {
+              let mut images = Vec::new();
+              for path in list.lines() {
+                  images.push((path.rsplit('/').next()?.to_string(), std::fs::read(path).ok()?));
+              }
+              let page = if a4 { ImagePage::fixed((595.0, 842.0), true) } else { ImagePage::Image };
+              let doc = from_images_with(&images, ImageResolution::Embedded, page).ok()?;
+              let bytes = pdfcraft_cos::write_full(&doc, &Default::default()).ok()?;
+              std::fs::write(out, bytes).ok()
+          }
+
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn pc_make_pdf(list: *const c_char, out: *const c_char, a4: bool) -> bool {
+              make(unsafe { text(list) }, unsafe { text(out) }, a4).is_some()
+          }
+
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn pc_open(path: *const c_char) -> *mut PageRenderer {
+              let Ok(bytes) = std::fs::read(unsafe { text(path) }) else { return std::ptr::null_mut() };
+              Box::into_raw(Box::new(PageRenderer::new(Arc::new(bytes), RenderConfig::default())))
+          }
+
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn pc_count(r: *mut PageRenderer) -> usize {
+              unsafe { &*r }.page_count()
+          }
+
+          type Sink = extern "C" fn(*mut std::ffi::c_void, *const u8, u32, u32);
+
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn pc_render(r: *mut PageRenderer, page: usize, scale: f32, ctx: *mut std::ffi::c_void, sink: Sink) -> bool {
+              let out = unsafe { &mut *r }.render(RenderRequest { page, scale, ..Default::default() });
+              if out.error.is_some() || out.width == 0 {
+                  return false;
+              }
+              sink(ctx, out.rgba.as_ptr(), out.width, out.height);
+              true
+          }
+
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn pc_close(r: *mut PageRenderer) {
+              drop(unsafe { Box::from_raw(r) });
+          }
+          EOF
+          cat > ios/bridge.h <<'EOF'
+          #include <stdbool.h>
+          #include <stdint.h>
+          #include <stddef.h>
+          typedef struct PCDoc PCDoc;
+          typedef void (*PCSink)(void *, const uint8_t *, uint32_t, uint32_t);
+          bool pc_make_pdf(const char *list, const char *out, bool a4);
+          PCDoc *pc_open(const char *path);
+          size_t pc_count(PCDoc *r);
+          bool pc_render(PCDoc *r, size_t page, float scale, void *ctx, PCSink sink);
+          void pc_close(PCDoc *r);
+          EOF
+          cat > ios/App.swift <<'EOF'
+          import SwiftUI
+          import PhotosUI
+          import UniformTypeIdentifiers
+          import CoreImage
+          import CoreImage.CIFilterBuiltins
+
+          @main struct RawApp: App {
+              var body: some Scene { WindowGroup {
+                  TabView {
+                      ToImages().tabItem { Label("PDF → Image", systemImage: "photo.on.rectangle") }
+                      ToPDF().tabItem { Label("Image → PDF", systemImage: "doc.richtext") }
+                      Editor().tabItem { Label("Edit", systemImage: "slider.horizontal.3") }
+                  }
+              } }
+          }
+
+          func temp(_ name: String) -> URL {
+              let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+              try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+              return dir.appendingPathComponent(name)
+          }
+
+          struct Screen<C: View>: View {
+              @ViewBuilder var content: C
+              var body: some View {
+                  VStack(spacing: 8) { content }
+                      .padding(.horizontal, 6)
+                      .controlSize(.large)
+                      .buttonStyle(.borderedProminent)
+                      .frame(maxWidth: .infinity, maxHeight: .infinity)
+              }
+          }
+
+          final class Box { var image: UIImage? }
+
+          func renderPages(_ url: URL, jpg: Bool, scale: Float) -> [URL] {
+              guard let doc = pc_open(url.path) else { return [] }
+              defer { pc_close(doc) }
+              var files: [URL] = []
+              for page in 0..<pc_count(doc) {
+                  autoreleasepool {
+                      let box = Box()
+                      _ = pc_render(doc, page, scale, Unmanaged.passUnretained(box).toOpaque()) { ctx, px, w, h in
+                          let data = Data(bytes: px!, count: Int(w) * Int(h) * 4) as CFData
+                          let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+                          if let provider = CGDataProvider(data: data),
+                             let cg = CGImage(width: Int(w), height: Int(h), bitsPerComponent: 8, bitsPerPixel: 32,
+                                              bytesPerRow: Int(w) * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info,
+                                              provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) {
+                              Unmanaged<Box>.fromOpaque(ctx!).takeUnretainedValue().image = UIImage(cgImage: cg)
+                          }
+                      }
+                      if let img = box.image, let out = jpg ? img.jpegData(compressionQuality: 0.92) : img.pngData() {
+                          let file = temp("page-\(page + 1).\(jpg ? "jpg" : "png")")
+                          if (try? out.write(to: file)) != nil { files.append(file) }
+                      }
+                  }
+              }
+              return files
+          }
+
+          struct ToImages: View {
+              @State private var picking = false
+              @State private var busy = false
+              @State private var jpg = true
+              @State private var scale: Float = 3
+              @State private var files: [URL] = []
+              @State private var note = ""
+              var body: some View {
+                  Screen {
+                      Picker("Format", selection: $jpg) { Text("JPG").tag(true); Text("PNG").tag(false) }.pickerStyle(.segmented)
+                      Picker("Quality", selection: $scale) { Text("144 dpi").tag(Float(2)); Text("216 dpi").tag(Float(3)); Text("288 dpi").tag(Float(4)) }.pickerStyle(.segmented)
+                      List(files, id: \.self) { f in
+                          HStack {
+                              if let i = UIImage(contentsOfFile: f.path) { Image(uiImage: i).resizable().scaledToFit().frame(height: 90) }
+                              Text(f.lastPathComponent)
+                          }
+                      }.listStyle(.plain)
+                      if busy { ProgressView() }
+                      Text(note).font(.footnote)
+                      if !files.isEmpty { ShareLink("Save / Share all", items: files) }
+                      Button("Choose PDF") { picking = true }.disabled(busy)
+                  }
+                  .fileImporter(isPresented: $picking, allowedContentTypes: [.pdf]) { result in
+                      guard let url = try? result.get() else { return }
+                      let access = url.startAccessingSecurityScopedResource()
+                      defer { if access { url.stopAccessingSecurityScopedResource() } }
+                      let copy = temp("input.pdf")
+                      guard (try? FileManager.default.copyItem(at: url, to: copy)) != nil else { note = "Could not read the file"; return }
+                      busy = true; files = []; note = ""
+                      let (j, s) = (jpg, scale)
+                      Task.detached {
+                          let out = renderPages(copy, jpg: j, scale: s)
+                          await MainActor.run { files = out; busy = false; note = out.isEmpty ? "Failed (locked or damaged PDF?)" : "\(out.count) pages" }
+                      }
+                  }
+              }
+          }
+
+          struct ToPDF: View {
+              @State private var items: [PhotosPickerItem] = []
+              @State private var a4 = true
+              @State private var pdf: URL?
+              @State private var note = ""
+              var body: some View {
+                  Screen {
+                      Picker("Page", selection: $a4) { Text("A4").tag(true); Text("Original size").tag(false) }.pickerStyle(.segmented)
+                      Spacer()
+                      Text(note)
+                      if let pdf { ShareLink("Save / Share PDF", item: pdf) }
+                      PhotosPicker("Choose images", selection: $items, selectionBehavior: .ordered, matching: .images).padding(.bottom, 8)
+                  }
+                  .onChange(of: items) { build() }
+                  .onChange(of: a4) { build() }
+              }
+              func build() {
+                  guard !items.isEmpty else { return }
+                  let (picked, page) = (items, a4)
+                  pdf = nil; note = "Working…"
+                  Task {
+                      var paths: [String] = []
+                      for (n, item) in picked.enumerated() {
+                          guard var data = try? await item.loadTransferable(type: Data.self) else { continue }
+                          if !(data.starts(with: [0xFF, 0xD8]) || data.starts(with: [0x89, 0x50])) {
+                              guard let j = UIImage(data: data)?.jpegData(compressionQuality: 0.95) else { continue }
+                              data = j
+                          }
+                          let f = temp("image-\(n + 1)")
+                          if (try? data.write(to: f)) != nil { paths.append(f.path) }
+                      }
+                      let out = temp("PdfCraft.pdf")
+                      let ok = !paths.isEmpty && pc_make_pdf(paths.joined(separator: "\n"), out.path, page)
+                      guard picked == items, page == a4 else { return }
+                      pdf = ok ? out : nil
+                      note = ok ? "\(paths.count) of \(picked.count) images added" : "Could not create the PDF"
+                  }
+              }
+          }
+
+          struct Editor: View {
+              @State private var item: PhotosPickerItem?
+              @State private var source: CIImage?
+              @State private var turns = 0
+              @State private var flip = false
+              @State private var bright = 0.0
+              @State private var contrast = 1.0
+              @State private var color = 1.0
+              @State private var trim = 0.0
+              @State private var shown: UIImage?
+              @State private var file: URL?
+              let context = CIContext()
+              var body: some View {
+                  Screen {
+                      if let shown { Image(uiImage: shown).resizable().scaledToFit().frame(maxHeight: .infinity) } else { Spacer() }
+                      if source != nil {
+                          HStack {
+                              Button("Rotate") { turns = (turns + 1) % 4; apply() }
+                              Button("Flip") { flip.toggle(); apply() }
+                              if let file { ShareLink("Save", item: file) }
+                          }
+                          row("sun.max", $bright, -0.5...0.5)
+                          row("circle.lefthalf.filled", $contrast, 0.5...1.5)
+                          row("drop", $color, 0...2)
+                          row("crop", $trim, 0...0.35)
+                      }
+                      PhotosPicker("Choose image", selection: $item, matching: .images).padding(.bottom, 8)
+                  }
+                  .onChange(of: item) {
+                      Task {
+                          guard let data = try? await item?.loadTransferable(type: Data.self),
+                                let img = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return }
+                          source = img; turns = 0; flip = false; bright = 0; contrast = 1; color = 1; trim = 0; apply()
+                      }
+                  }
+              }
+              func row(_ icon: String, _ value: Binding<Double>, _ range: ClosedRange<Double>) -> some View {
+                  HStack {
+                      Image(systemName: icon).frame(width: 28)
+                      Slider(value: value, in: range) { editing in if !editing { apply() } }
+                  }
+              }
+              func apply() {
+                  guard var img = source else { return }
+                  let f = CIFilter.colorControls()
+                  f.inputImage = img; f.brightness = Float(bright); f.contrast = Float(contrast); f.saturation = Float(color)
+                  img = f.outputImage ?? img
+                  img = img.cropped(to: img.extent.insetBy(dx: img.extent.width * trim, dy: img.extent.height * trim))
+                  if flip { img = img.oriented(.upMirrored) }
+                  for _ in 0..<turns { img = img.oriented(.right) }
+                  guard let cg = context.createCGImage(img, from: img.extent) else { return }
+                  let ui = UIImage(cgImage: cg)
+                  shown = ui
+                  let out = temp("edited.jpg")
+                  file = (try? ui.jpegData(compressionQuality: 0.95)?.write(to: out)) != nil ? out : nil
+              }
+          }
+          EOF
+          cat > ios/project.yml <<'EOF'
+          name: PdfCraftRaw
+          options:
+            deploymentTarget:
+              iOS: "17.0"
           targets:
-            PdfCraft:
+            PdfCraftRaw:
               type: application
               platform: iOS
-              sources:
-                - App
-                - { path: web, type: folder }
-              settings:
-                PRODUCT_BUNDLE_IDENTIFIER: com.personal.pdfcraft
-                TARGETED_DEVICE_FAMILY: "1"
-                ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+              sources: [App.swift]
               info:
                 path: Info.plist
                 properties:
+                  CFBundleDisplayName: PdfCraft Raw
                   UILaunchScreen: {}
-                  UIFileSharingEnabled: true
-                  LSSupportsOpeningDocumentsInPlace: true
-                  UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+                  UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.example.pdfcraftraw
+                  TARGETED_DEVICE_FAMILY: "1"
+                  SWIFT_VERSION: "5.0"
+                  SWIFT_OBJC_BRIDGING_HEADER: bridge.h
+                  LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/aarch64-apple-ios/release
+                  OTHER_LDFLAGS: -lpdfcraft_ios_bridge -liconv
           EOF
-          cat > App/App.swift <<'EOF'
-          import SwiftUI
-          import WebKit
-
-          @main struct PdfCraftApp: App {
-              var body: some Scene { WindowGroup { RootView() } }
-          }
-
-          struct Command: Identifiable {
-              let id, label, menu: String
-              let enabled: Bool
-          }
-
-          struct RootView: View {
-              @StateObject private var engine = Engine()
-              @State private var showAll = false
-              @State private var search = ""
-
-              var body: some View {
-                  VStack(spacing: 0) {
-                      WebView(web: engine.web)
-                      HStack {
-                          button("Open", "folder", "file.open")
-                          button("Undo", "arrow.uturn.backward", "edit.undo")
-                          button("Redo", "arrow.uturn.forward", "edit.redo")
-                          button("Find", "magnifyingglass", "edit.find")
-                          button("Save", "square.and.arrow.down", "file.save")
-                          Button { Task { await engine.load(); showAll = true } } label: { item("More", "ellipsis.circle") }
-                      }
-                      .padding(.top, 8)
-                      .background(.bar)
-                  }
-                  .sheet(isPresented: $showAll) { allCommands }
-              }
-
-              func item(_ title: String, _ icon: String) -> some View {
-                  VStack(spacing: 3) {
-                      Image(systemName: icon).font(.system(size: 21))
-                      Text(title).font(.caption2)
-                  }
-                  .frame(maxWidth: .infinity, minHeight: 46)
-              }
-
-              func button(_ title: String, _ icon: String, _ id: String) -> some View {
-                  Button { engine.run(id) } label: { item(title, icon) }
-              }
-
-              var allCommands: some View {
-                  let list = engine.commands.filter { search.isEmpty || $0.label.localizedCaseInsensitiveContains(search) }
-                  let groups = Dictionary(grouping: list, by: \.menu)
-                  return NavigationStack {
-                      List {
-                          Section { Button { pick("app.preferences") } label: { Label("Settings", systemImage: "gearshape") } }
-                          ForEach(groups.keys.sorted(), id: \.self) { key in
-                              Section(key) {
-                                  ForEach(groups[key]!) { c in
-                                      Button(c.label) { pick(c.id) }.disabled(!c.enabled)
-                                  }
-                              }
-                          }
-                      }
-                      .searchable(text: $search, prompt: "Search all tools")
-                      .navigationTitle("All Tools")
-                      .toolbar { Button("Done") { showAll = false } }
-                  }
-                  .presentationDetents([.medium, .large])
-              }
-
-              func pick(_ id: String) {
-                  showAll = false
-                  engine.run(id)
-              }
-          }
-
-          struct WebView: UIViewRepresentable {
-              let web: WKWebView
-              func makeUIView(context: Context) -> WKWebView { web }
-              func updateUIView(_ view: WKWebView, context: Context) {}
-          }
-          EOF
-          cat > App/Engine.swift <<'EOF'
-          import SwiftUI
-          import WebKit
-          import UniformTypeIdentifiers
-
-          final class Files: NSObject, WKURLSchemeHandler {
-              func webView(_ w: WKWebView, start task: WKURLSchemeTask) {
-                  let url = task.request.url!
-                  let path = url.path.count > 1 ? String(url.path.dropFirst()) : "index.html"
-                  let file = Bundle.main.bundleURL.appendingPathComponent("web/" + path)
-                  guard let data = try? Data(contentsOf: file) else {
-                      task.didFailWithError(URLError(.fileDoesNotExist)); return
-                  }
-                  let types = ["js": "text/javascript", "wasm": "application/wasm", "html": "text/html"]
-                  let type = types[file.pathExtension] ?? "application/octet-stream"
-                  task.didReceive(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
-                      headerFields: ["Content-Type": type, "Content-Length": "\(data.count)"])!)
-                  task.didReceive(data)
-                  task.didFinish()
-              }
-              func webView(_ w: WKWebView, stop task: WKURLSchemeTask) {}
-          }
-
-          @MainActor final class Engine: NSObject, ObservableObject, WKNavigationDelegate, WKDownloadDelegate {
-              @Published var commands: [Command] = []
-              let web: WKWebView
-              private var saved: URL?
-
-              override init() {
-                  let config = WKWebViewConfiguration()
-                  config.setURLSchemeHandler(Files(), forURLScheme: "pdfcraft")
-                  web = WKWebView(frame: .zero, configuration: config)
-                  super.init()
-                  web.navigationDelegate = self
-                  web.scrollView.isScrollEnabled = false
-                  web.load(URLRequest(url: URL(string: "pdfcraft://app/index.html?control&embedded")!))
-              }
-
-              func run(_ id: String) {
-                  UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                  web.evaluateJavaScript("window.pdfcraft && window.pdfcraft.execute('\(id)'); void 0")
-              }
-
-              func load() async {
-                  let js = "const r = await window.pdfcraft.commands(); return JSON.stringify((r.result || r).commands)"
-                  guard let text = try? await web.callAsyncJavaScript(js, contentWorld: .page) as? String,
-                        let list = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: Any]]
-                  else { return }
-                  commands = list.compactMap { d in
-                      guard let id = d["id"] as? String, let label = d["label"] as? String, id != "ui.panel" else { return nil }
-                      return Command(id: id, label: label, menu: d["menu"] as? String ?? "Other", enabled: d["enabled"] as? Bool ?? true)
-                  }
-              }
-
-              func webView(_ w: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-                  if action.shouldPerformDownload { return .download }
-                  if let url = action.request.url, ["http", "https", "mailto"].contains(url.scheme ?? "") {
-                      await UIApplication.shared.open(url)
-                      return .cancel
-                  }
-                  return .allow
-              }
-              func webView(_ w: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-                  download.delegate = self
-              }
-              func download(_ d: WKDownload, decideDestinationUsing r: URLResponse, suggestedFilename name: String) async -> URL? {
-                  let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
-                  try? FileManager.default.removeItem(at: url)
-                  saved = url
-                  return url
-              }
-              func downloadDidFinish(_ download: WKDownload) {
-                  guard let saved, let root = web.window?.rootViewController else { return }
-                  var top = root
-                  while let next = top.presentedViewController { top = next }
-                  top.present(UIDocumentPickerViewController(forExporting: [saved], asCopy: true), animated: true)
-              }
-          }
-          EOF
+      - name: Build Rust engine
+        working-directory: pdfcraft-main
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-apple-ios
+          cargo build --release --target aarch64-apple-ios -p pdfcraft-ios-bridge
       - name: Build unsigned IPA
+        working-directory: pdfcraft-main/ios
         run: |
           brew install xcodegen
-          xcodegen generate
-          xcodebuild -project PdfCraft.xcodeproj -scheme PdfCraft -configuration Release \
-            -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          xcodegen
+          xcodebuild -project PdfCraftRaw.xcodeproj -scheme PdfCraftRaw -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
           mkdir Payload
-          cp -R build/Build/Products/Release-iphoneos/PdfCraft.app Payload/
-          zip -qr PdfCraft-unsigned.ipa Payload
+          cp -R build/Build/Products/Release-iphoneos/PdfCraftRaw.app Payload/
+          zip -qry ../../PdfCraftRaw.ipa Payload
       - uses: actions/upload-artifact@v4
-        with: { name: PdfCraft-ipa, path: PdfCraft-unsigned.ipa }
+        with:
+          name: PdfCraftRaw-ipa
+          path: PdfCraftRaw.ipa
