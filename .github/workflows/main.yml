@@ -96,6 +96,7 @@ jobs:
           cat > ios/App.swift <<'EOF'
           import SwiftUI
           import PhotosUI
+          import Mantis
           import UniformTypeIdentifiers
           import CoreImage
           import CoreImage.CIFilterBuiltins
@@ -233,15 +234,32 @@ jobs:
               }
           }
 
+          // Mantis (MIT): https://github.com/guoyingtao/Mantis
+          struct Cropper: UIViewControllerRepresentable {
+              let image: UIImage
+              let done: (UIImage?) -> Void
+              func makeUIViewController(context: Context) -> Mantis.CropViewController {
+                  let c: Mantis.CropViewController = Mantis.cropViewController(image: image)
+                  c.delegate = context.coordinator
+                  return c
+              }
+              func updateUIViewController(_ c: Mantis.CropViewController, context: Context) {}
+              func makeCoordinator() -> Coordinator { Coordinator(done) }
+              final class Coordinator: CropViewControllerDelegate {
+                  let done: (UIImage?) -> Void
+                  init(_ done: @escaping (UIImage?) -> Void) { self.done = done }
+                  func cropViewControllerDidCrop(_ c: Mantis.CropViewController, cropped: UIImage, transformation: Transformation, cropInfo: CropInfo) { done(cropped) }
+                  func cropViewControllerDidCancel(_ c: Mantis.CropViewController, original: UIImage) { done(nil) }
+              }
+          }
+
           struct Editor: View {
               @State private var item: PhotosPickerItem?
               @State private var source: CIImage?
-              @State private var turns = 0
-              @State private var flip = false
+              @State private var cropping = false
               @State private var bright = 0.0
               @State private var contrast = 1.0
               @State private var color = 1.0
-              @State private var trim = 0.0
               @State private var shown: UIImage?
               @State private var file: URL?
               let context = CIContext()
@@ -250,22 +268,28 @@ jobs:
                       if let shown { Image(uiImage: shown).resizable().scaledToFit().frame(maxHeight: .infinity) } else { Spacer() }
                       if source != nil {
                           HStack {
-                              Button("Rotate") { turns = (turns + 1) % 4; apply() }
-                              Button("Flip") { flip.toggle(); apply() }
+                              Button("Crop / Rotate") { cropping = true }
                               if let file { ShareLink("Save", item: file) }
                           }
                           row("sun.max", $bright, -0.5...0.5)
                           row("circle.lefthalf.filled", $contrast, 0.5...1.5)
                           row("drop", $color, 0...2)
-                          row("crop", $trim, 0...0.35)
                       }
                       PhotosPicker("Choose image", selection: $item, matching: .images).padding(.bottom, 8)
                   }
-                  .onChange(of: item) {
+                  .fullScreenCover(isPresented: $cropping) {
+                  if let source, let cg = context.createCGImage(source, from: source.extent) {
+                      Cropper(image: UIImage(cgImage: cg)) { result in
+                          if let cut = result?.cgImage { self.source = CIImage(cgImage: cut); apply() }
+                          cropping = false
+                      }.ignoresSafeArea()
+                  }
+              }
+              .onChange(of: item) {
                       Task {
                           guard let data = try? await item?.loadTransferable(type: Data.self),
                                 let img = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return }
-                          source = img; turns = 0; flip = false; bright = 0; contrast = 1; color = 1; trim = 0; apply()
+                          source = img; bright = 0; contrast = 1; color = 1; apply()
                       }
                   }
               }
@@ -280,9 +304,6 @@ jobs:
                   let f = CIFilter.colorControls()
                   f.inputImage = img; f.brightness = Float(bright); f.contrast = Float(contrast); f.saturation = Float(color)
                   img = f.outputImage ?? img
-                  img = img.cropped(to: img.extent.insetBy(dx: img.extent.width * trim, dy: img.extent.height * trim))
-                  if flip { img = img.oriented(.upMirrored) }
-                  for _ in 0..<turns { img = img.oriented(.right) }
                   guard let cg = context.createCGImage(img, from: img.extent) else { return }
                   let ui = UIImage(cgImage: cg)
                   shown = ui
@@ -296,16 +317,23 @@ jobs:
           options:
             deploymentTarget:
               iOS: "17.0"
+          packages:
+            Mantis:
+              url: https://github.com/guoyingtao/Mantis-spm.git
+              majorVersion: 3.1.1
           targets:
             PdfCraftRaw:
               type: application
               platform: iOS
               sources: [App.swift]
+              dependencies:
+                - package: Mantis
               info:
                 path: Info.plist
                 properties:
                   CFBundleDisplayName: PdfCraft Raw
                   UILaunchScreen: {}
+                  NSPhotoLibraryAddUsageDescription: Save your edited images to Photos
                   UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
               settings:
                 base:
