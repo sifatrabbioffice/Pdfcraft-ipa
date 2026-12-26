@@ -104,6 +104,7 @@ jobs:
           @main struct RawApp: App {
               var body: some Scene { WindowGroup {
                   TabView {
+                      Library().tabItem { Label("Scan", systemImage: "doc.viewfinder") }
                       ToImages().tabItem { Label("PDF → Image", systemImage: "photo.on.rectangle") }
                       ToPDF().tabItem { Label("Image → PDF", systemImage: "doc.richtext") }
                       Editor().tabItem { Label("Edit", systemImage: "slider.horizontal.3") }
@@ -312,6 +313,264 @@ jobs:
               }
           }
           EOF
+          mkdir -p ios/Assets.xcassets/AppIcon.appiconset
+          cat > ios/Assets.xcassets/AppIcon.appiconset/Contents.json <<'EOF'
+          {"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}
+          EOF
+          python3 - <<'EOF'
+          import zlib, struct
+          def px(x, y):
+              if 500 <= y < 530 and 170 <= x < 854: return (255, 150, 40)
+              if 262 <= x < 762 and 162 <= y < 862:
+                  if 330 <= x < 694 and y in [*range(270,300), *range(370,400), *range(620,650), *range(720,750)]: return (90,110,120)
+                  return (255,255,255)
+              return (14,116,110)
+          raw = b"".join(b"\0" + bytes(v for x in range(1024) for v in px(x, y)) for y in range(1024))
+          def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+          open("ios/Assets.xcassets/AppIcon.appiconset/icon.png","wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB",1024,1024,8,2,0,0,0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+          EOF
+          cat > ios/Scan.swift <<'EOF'
+          import SwiftUI
+          import PhotosUI
+          import VisionKit
+          import Vision
+          import PDFKit
+          import CoreImage.CIFilterBuiltins
+
+          struct ScanDoc: Codable, Identifiable {
+              var id = UUID()
+              var name: String
+              var pages: [String] = []
+              var filter = "Enhance"
+          }
+          let filters = ["Original", "Enhance", "Gray", "B&W"]
+          let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+          let ciContext = CIContext()
+
+          final class Store: ObservableObject {
+              @Published var docs: [ScanDoc] = [] {
+                  didSet { try? JSONEncoder().encode(docs).write(to: docsDir.appendingPathComponent("index.json"), options: .atomic) }
+              }
+              init() {
+                  if let d = try? Data(contentsOf: docsDir.appendingPathComponent("index.json")),
+                     let v = try? JSONDecoder().decode([ScanDoc].self, from: d) { docs = v }
+              }
+              func save(_ data: [Data]) -> [String] {
+                  data.compactMap { d in
+                      let n = UUID().uuidString + ".jpg"
+                      return (try? d.write(to: docsDir.appendingPathComponent(n))) != nil ? n : nil
+                  }
+              }
+              func add(_ data: [Data]) {
+                  let pages = save(data)
+                  if !pages.isEmpty { docs.insert(ScanDoc(name: "Scan \(Date().formatted(date: .abbreviated, time: .shortened))", pages: pages), at: 0) }
+              }
+          }
+
+          func pageImage(_ name: String, _ filter: String) -> UIImage? {
+              let url = docsDir.appendingPathComponent(name)
+              guard var img = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else { return nil }
+              let extent = img.extent
+              if filter != "Original" {
+                  let e = CIFilter.documentEnhancer(); e.inputImage = img; e.amount = 1
+                  img = e.outputImage ?? img
+              }
+              if filter == "Gray" || filter == "B&W" {
+                  let m = CIFilter.photoEffectMono(); m.inputImage = img
+                  img = m.outputImage ?? img
+              }
+              if filter == "B&W" {
+                  let t = CIFilter.colorThreshold(); t.inputImage = img; t.threshold = 0.6
+                  img = t.outputImage ?? img
+              }
+              return ciContext.createCGImage(img, from: extent).map { UIImage(cgImage: $0) }
+          }
+
+          func ocr(_ image: UIImage) -> [VNRecognizedTextObservation] {
+              guard let cg = image.cgImage else { return [] }
+              let r = VNRecognizeTextRequest()
+              r.recognitionLevel = .accurate
+              r.automaticallyDetectsLanguage = true
+              try? VNImageRequestHandler(cgImage: cg).perform([r])
+              return r.results ?? []
+          }
+
+          func makePDF(_ doc: ScanDoc, idCard: Bool, password: String) -> URL? {
+              let out = temp(doc.name.replacingOccurrences(of: "/", with: "-") + ".pdf")
+              let a4 = CGRect(x: 0, y: 0, width: 595, height: 842)
+              let data = UIGraphicsPDFRenderer(bounds: a4).pdfData { pdf in
+                  for (i, name) in doc.pages.enumerated() {
+                      autoreleasepool {
+                          guard let img = pageImage(name, doc.filter) else { return }
+                          if idCard {
+                              if i % 2 == 0 { pdf.beginPage() }
+                              let s = min(340 / img.size.width, 260 / img.size.height)
+                              let size = CGSize(width: img.size.width * s, height: img.size.height * s)
+                              img.draw(in: CGRect(origin: CGPoint(x: (595 - size.width) / 2, y: i % 2 == 0 ? 100 : 440), size: size))
+                              return
+                          }
+                          let h = 595 * img.size.height / img.size.width
+                          pdf.beginPage(withBounds: CGRect(x: 0, y: 0, width: 595, height: h), pageInfo: [:])
+                          // text goes under the picture so the PDF stays searchable
+                          for o in ocr(img) {
+                              guard let t = o.topCandidates(1).first?.string else { continue }
+                              let b = o.boundingBox
+                              let font = UIFont.systemFont(ofSize: max(4, b.height * h * 0.8))
+                              let w = (t as NSString).size(withAttributes: [.font: font]).width
+                              let c = pdf.cgContext
+                              c.saveGState()
+                              c.translateBy(x: b.minX * 595, y: (1 - b.maxY) * h)
+                              c.scaleBy(x: b.width * 595 / max(w, 1), y: 1)
+                              (t as NSString).draw(at: .zero, withAttributes: [.font: font])
+                              c.restoreGState()
+                          }
+                          img.draw(in: CGRect(x: 0, y: 0, width: 595, height: h))
+                      }
+                  }
+              }
+              if password.isEmpty { return (try? data.write(to: out)) != nil ? out : nil }
+              let ok = PDFDocument(data: data)?.write(to: out, withOptions: [.userPasswordOption: password, .ownerPasswordOption: password]) ?? false
+              return ok ? out : nil
+          }
+
+          struct Camera: UIViewControllerRepresentable {
+              let done: ([Data]) -> Void
+              func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
+                  let c = VNDocumentCameraViewController()
+                  c.delegate = context.coordinator
+                  return c
+              }
+              func updateUIViewController(_ c: VNDocumentCameraViewController, context: Context) {}
+              func makeCoordinator() -> Coordinator { Coordinator(done) }
+              final class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate {
+                  let done: ([Data]) -> Void
+                  init(_ done: @escaping ([Data]) -> Void) { self.done = done }
+                  func documentCameraViewController(_ c: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) {
+                      done((0..<scan.pageCount).compactMap { scan.imageOfPage(at: $0).jpegData(compressionQuality: 0.9) })
+                  }
+                  func documentCameraViewControllerDidCancel(_ c: VNDocumentCameraViewController) { done([]) }
+                  func documentCameraViewController(_ c: VNDocumentCameraViewController, didFailWithError error: Error) { done([]) }
+              }
+          }
+
+          struct AddButtons: View {
+              let add: ([Data]) -> Void
+              @State private var camera = false
+              @State private var items: [PhotosPickerItem] = []
+              var body: some View {
+                  HStack {
+                      Button { camera = true } label: { Label("Scan", systemImage: "camera.viewfinder").frame(maxWidth: .infinity) }
+                      PhotosPicker(selection: $items, selectionBehavior: .ordered, matching: .images) { Label("Import", systemImage: "photo") }
+                  }
+                  .fullScreenCover(isPresented: $camera) { Camera { d in camera = false; add(d) }.ignoresSafeArea() }
+                  .onChange(of: items) {
+                      guard !items.isEmpty else { return }
+                      let picked = items
+                      Task {
+                          var data: [Data] = []
+                          for i in picked {
+                              if let d = try? await i.loadTransferable(type: Data.self) { data.append(d) }
+                          }
+                          add(data); items = []
+                      }
+                  }
+              }
+          }
+
+          struct Library: View {
+              @StateObject private var store = Store()
+              @State private var search = ""
+              var body: some View {
+                  NavigationStack {
+                      Screen {
+                          List {
+                              ForEach($store.docs) { $doc in
+                                  if search.isEmpty || doc.name.localizedCaseInsensitiveContains(search) {
+                                      NavigationLink { Detail(store: store, doc: $doc) } label: {
+                                          VStack(alignment: .leading) { Text(doc.name); Text("\(doc.pages.count) pages").font(.caption) }
+                                      }
+                                  }
+                              }
+                              .onDelete { set in
+                                  for i in set { for p in store.docs[i].pages { try? FileManager.default.removeItem(at: docsDir.appendingPathComponent(p)) } }
+                                  store.docs.remove(atOffsets: set)
+                              }
+                          }
+                          .listStyle(.plain)
+                          .searchable(text: $search)
+                          AddButtons { store.add($0) }.padding(.bottom, 8)
+                      }
+                      .navigationTitle("PataScan")
+                  }
+              }
+          }
+
+          struct Detail: View {
+              @ObservedObject var store: Store
+              @Binding var doc: ScanDoc
+              @State private var out: [URL] = []
+              @State private var password = ""
+              @State private var idCard = false
+              @State private var text = ""
+              @State private var busy = false
+              var body: some View {
+                  Screen {
+                      TextField("Name", text: $doc.name).textFieldStyle(.roundedBorder)
+                      Picker("Filter", selection: $doc.filter) { ForEach(filters, id: \.self) { Text($0) } }.pickerStyle(.segmented)
+                      List {
+                          ForEach(doc.pages, id: \.self) { p in
+                              if let i = pageImage(p, doc.filter) { Image(uiImage: i).resizable().scaledToFit().frame(maxHeight: 220) }
+                          }
+                          .onMove { doc.pages.move(fromOffsets: $0, toOffset: $1) }
+                          .onDelete { doc.pages.remove(atOffsets: $0) }
+                          if !text.isEmpty {
+                              Button("Copy text") { UIPasteboard.general.string = text }
+                              Text(text).textSelection(.enabled)
+                          }
+                      }
+                      .listStyle(.plain)
+                      SecureField("PDF password (optional)", text: $password).textFieldStyle(.roundedBorder)
+                      Toggle("ID card (2 sides on A4)", isOn: $idCard)
+                      if busy { ProgressView() }
+                      if !out.isEmpty { ShareLink("Share / Save", items: out) }
+                      HStack {
+                          Button("PDF") {
+                              let (d, c, p) = (doc, idCard, password)
+                              run { if let u = makePDF(d, idCard: c, password: p) { await MainActor.run { out = [u] } } }
+                          }
+                          Button("JPG") {
+                              let d = doc
+                              run {
+                                  let urls: [URL] = d.pages.enumerated().compactMap { n, p in
+                                      let u = temp("page-\(n + 1).jpg")
+                                      return (try? pageImage(p, d.filter)?.jpegData(compressionQuality: 0.92)?.write(to: u)) != nil ? u : nil
+                                  }
+                                  await MainActor.run { out = urls }
+                              }
+                          }
+                          Button("OCR") {
+                              let d = doc
+                              run {
+                                  let t = d.pages.compactMap { pageImage($0, d.filter) }
+                                      .flatMap { ocr($0) }.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+                                  await MainActor.run { text = t.isEmpty ? "No text found" : t }
+                              }
+                          }
+                      }.disabled(busy)
+                      AddButtons { doc.pages += store.save($0) }.padding(.bottom, 8)
+                  }
+                  .toolbar { EditButton() }
+                  .onChange(of: doc.filter) { out = [] }
+                  .onChange(of: doc.pages) { out = [] }
+                  .onChange(of: password) { out = [] }
+                  .onChange(of: idCard) { out = [] }
+              }
+              func run(_ work: @escaping () async -> Void) {
+                  busy = true; out = []
+                  Task.detached { await work(); await MainActor.run { busy = false } }
+              }
+          }
+          EOF
           cat > ios/project.yml <<'EOF'
           name: PdfCraftRaw
           options:
@@ -325,13 +584,14 @@ jobs:
             PdfCraftRaw:
               type: application
               platform: iOS
-              sources: [App.swift]
+              sources: [App.swift, Scan.swift, Assets.xcassets]
               dependencies:
                 - package: Mantis
               info:
                 path: Info.plist
                 properties:
-                  CFBundleDisplayName: PdfCraft Raw
+                  CFBundleDisplayName: PataScan
+                  NSCameraUsageDescription: Scan documents with the camera
                   UILaunchScreen: {}
                   NSPhotoLibraryAddUsageDescription: Save your edited images to Photos
                   UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
@@ -339,6 +599,7 @@ jobs:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.example.pdfcraftraw
                   TARGETED_DEVICE_FAMILY: "1"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
                   SWIFT_VERSION: "5.0"
                   SWIFT_OBJC_BRIDGING_HEADER: bridge.h
                   LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/aarch64-apple-ios/release
